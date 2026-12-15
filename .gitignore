@@ -1,3 +1,4 @@
 instructions.md
 .env 
 .env*
+__pycache__/
