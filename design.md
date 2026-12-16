@@ -2,8 +2,6 @@
 
 > Synq AI FDE exercise. Supplier-document feed + "What are the payment terms?" answer API. Deterministic, multi-tenant, evidence-first. Minimum tables, no LLM, no RAG.
 
-
-
 ```mermaid
 graph TB
     subgraph CLIENT["🖥️ Callers"]
@@ -42,8 +40,6 @@ graph TB
     ANSW --> DOC
     READY -.-> DB
 ```
-
-
 
 ```mermaid
 graph LR
