@@ -1,6 +1,6 @@
 # Procurement Evidence Service — Design & Architecture
 
-> Synq AI FDE exercise. Supplier-document feed + "What are the payment terms?" answer API. Deterministic, multi-tenant, evidence-first. Minimum tables, no LLM, no RAG.
+> This is the design document for the Procurement Evidence Service, a small backend that stores supplier documents sent by an upstream feed and answers one question, "What are the payment terms?", with the exact source line as proof. It covers the architecture, data flow, database design, core logic, deployment and testing.
 
 ```mermaid
 graph TB
