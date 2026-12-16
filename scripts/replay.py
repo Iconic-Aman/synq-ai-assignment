@@ -10,11 +10,11 @@ load_dotenv()
 
 def _get_tokens() -> dict[str, str]:
     tokens = {
-        "alder_feed": os.getenv("ALDER_FEED_TOKEN", ""),
-        "birch_feed": os.getenv("BIRCH_FEED_TOKEN", ""),
+        "alder_feed": os.getenv("ALDER_FEED_TOKEN") or os.getenv("alder_feed", ""),
+        "birch_feed": os.getenv("BIRCH_FEED_TOKEN") or os.getenv("birch_feed", ""),
     }
     if not all(tokens.values()):
-        raise RuntimeError("ALDER_FEED_TOKEN and BIRCH_FEED_TOKEN must be set")
+        raise RuntimeError("ALDER_FEED_TOKEN/alder_feed and BIRCH_FEED_TOKEN/birch_feed must be set")
     return tokens
 
 

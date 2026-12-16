@@ -35,7 +35,7 @@ def _write_document(conn: Connection, company: str, ev: EventRequest) -> None:
 
 def ingest_event(conn: Connection, company: str, ev: EventRequest) -> str:
     with conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{company}\0{ev.document_id}",))
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (company, ev.document_id))
 
         inserted = conn.execute(
             """
