@@ -4,8 +4,10 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.162.5",
+    "httpx>=0.29.0",
     "psycopg-pool>=3.3.4",
     "psycopg[binary]>=3.3.10",
+    "pytest>=9.2.0",
     "python-dotenv>=1.2.4",
     "uvicorn>=0.54.0",
 ]
