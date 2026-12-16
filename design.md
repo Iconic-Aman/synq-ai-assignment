@@ -2,66 +2,57 @@
 
 > Synq AI FDE exercise. Supplier-document feed + "What are the payment terms?" answer API. Deterministic, multi-tenant, evidence-first. Minimum tables, no LLM, no RAG.
 
----
 
-## 1. High-Level Architecture
 
 ```mermaid
 graph TB
     subgraph CLIENT["🖥️ Callers"]
-        FEED["Feed Sender\nreplay.py / upstream"]
-        READER["Reader\ncurl / CLI"]
+        FEED["Feed Sender"]
+        READER["Reader"]
     end
 
-    subgraph GATEWAY["🌐 API Gateway — FastAPI"]
-        EV["POST /events\nfeed role only"]
-        ANS["POST /answers\nreader roles only"]
-        HEALTH["GET /healthz\nGET /readyz"]
+    subgraph API["🌐 API — FastAPI"]
+        EV["POST /events"]
+        ANS["POST /answers"]
+        READY["GET /readyz"]
     end
 
-    subgraph AUTH["🔐 Auth"]
-        TOK["Bearer token\nsha256 hash"]
-        CRED["api_credentials\ncompany + role"]
-        TOK --> CRED
+    AUTH["🔐 Auth\ntoken → company + role"]
+
+    subgraph LOGIC["⚙️ Logic"]
+        ING["Ingest\none transaction per event"]
+        ANSW["Answer\nfilter + match payment line"]
     end
 
-    subgraph CORE["⚙️ Core Logic"]
-        ING["ingest.py\none transaction\nper event"]
-        LOCK["Advisory xact lock\nper company + document"]
-        ANSW["answers.py\nSQL filter + regex"]
-        ING --> LOCK
+    subgraph DB["🗄️ Neon Postgres"]
+        CRED["api_credentials"]
+        EVT["events"]
+        DOC["documents"]
     end
 
-    subgraph DATA["🗄️ Data Layer — Neon Postgres"]
-        EVT["events\nappend-only diary"]
-        DOC["documents\ncurrent state only"]
-        CREDT["api_credentials\ntoken hashes"]
-    end
-
-    subgraph INFRA["🐳 Infra"]
-        DOCKER["Docker\nnon-root image"]
-        HOST["Render / Fly.io\nsandbox host"]
-        POOL["Neon pooled URL\napp runtime"]
-        DIRECT["Neon direct URL\nmigrations only"]
-        BRANCH["Neon branch\nmigration rehearsal"]
-    end
-
-    FEED -->|"Bearer token"| EV
-    READER -->|"Bearer token"| ANS
-    GATEWAY --> AUTH
+    FEED -->|"token"| EV
+    READER -->|"token"| ANS
+    EV --> AUTH
+    ANS --> AUTH
+    AUTH --> CRED
     EV --> ING
     ANS --> ANSW
     ING --> EVT
     ING --> DOC
     ANSW --> DOC
-    CRED --> CREDT
-    INFRA -.->|"hosts"| GATEWAY
-    POOL -.->|"app connections"| DATA
-    DIRECT -.->|"DDL via migrate.py"| DATA
-    BRANCH -.->|"rehearsal"| DATA
+    READY -.-> DB
 ```
 
----
+
+
+```mermaid
+graph LR
+    REPO["📦 Repo\nDockerfile"] -->|"build"| IMG["🐳 Container image"]
+    IMG -->|"deploy"| APP["☁️ Render\nrunning app"]
+    APP -->|"pooled URL"| NEON[("🗄️ Neon Postgres")]
+    MIG["Migrations"] -->|"direct URL"| NEON
+    MIG -.->|"rehearse first"| BR["Neon branch\ndisposable copy"]
+```
 
 ## 2. Data Flow
 
@@ -172,64 +163,64 @@ procurement-evidence/
 
 ### Layer 1 — API & Validation
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **FastAPI** ✓ | `/events`, `/answers`, health | Alt: Flask |
+| Tech                  | Role                                      | Notes                   |
+| --------------------- | ----------------------------------------- | ----------------------- |
+| **FastAPI** ✓  | `/events`, `/answers`, health         | Alt: Flask              |
 | **Pydantic v2** | Strict request models, `extra="forbid"` | Unknown fields rejected |
-| **Uvicorn** | Server inside the container | Alt: Gunicorn |
+| **Uvicorn**     | Server inside the container               | Alt: Gunicorn           |
 
 ### Layer 2 — Database & Migrations
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **Neon Postgres** ✓ | Deployed database | Required |
-| **Local Postgres (Docker)** | Repeatable tests | Same major version as Neon |
-| **psycopg 3 + psycopg_pool** | Driver with real transactions | Alt: asyncpg |
-| **Plain SQL migrations** | `migrations/NNN_name.sql` + small runner | Alt: Alembic |
+| Tech                               | Role                                       | Notes                      |
+| ---------------------------------- | ------------------------------------------ | -------------------------- |
+| **Neon Postgres** ✓         | Deployed database                          | Required                   |
+| **Local Postgres (Docker)**  | Repeatable tests                           | Same major version as Neon |
+| **psycopg 3 + psycopg_pool** | Driver with real transactions              | Alt: asyncpg               |
+| **Plain SQL migrations**     | `migrations/NNN_name.sql` + small runner | Alt: Alembic               |
 
 ### Layer 3 — Ingest Engine
 
 > ⚠️ **Hardest layer.** Correct under duplicates, retries, out-of-order events, withdrawals and simultaneous requests. One transaction per event, one lock per document.
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **`pg_advisory_xact_lock`** ✓ | One event at a time per document | Works even when the row does not exist yet; pooler-safe |
-| **`INSERT ... ON CONFLICT DO NOTHING`** | Atomic event-ID dedupe | Primary key `(company, event_id)` |
-| **Plain column comparison** | Retry vs conflict check | No hashes, no JSON blobs |
-| **Lookup in `events`** | Catch "same revision, different content" | Index on `(company, document_id, revision)` |
+| Tech                                            | Role                                     | Notes                                                   |
+| ----------------------------------------------- | ---------------------------------------- | ------------------------------------------------------- |
+| **`pg_advisory_xact_lock`** ✓          | One event at a time per document         | Works even when the row does not exist yet; pooler-safe |
+| **`INSERT ... ON CONFLICT DO NOTHING`** | Atomic event-ID dedupe                   | Primary key `(company, event_id)`                     |
+| **Plain column comparison**               | Retry vs conflict check                  | No hashes, no JSON blobs                                |
+| **Lookup in `events`**                  | Catch "same revision, different content" | Index on `(company, document_id, revision)`           |
 
 ### Layer 4 — Answer Engine
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **One fixed SQL query** | Company + supplier + active + visibility filter | Filter in SQL, not in Python |
-| **Python `re.fullmatch`** | Find `Payment terms: net N days.` lines | Exact full line, digits `[0-9]` only |
-| **Pure `decide()` function** | answered / insufficient / conflicting | Easy to unit test |
+| Tech                                 | Role                                            | Notes                                  |
+| ------------------------------------ | ----------------------------------------------- | -------------------------------------- |
+| **One fixed SQL query**        | Company + supplier + active + visibility filter | Filter in SQL, not in Python           |
+| **Python `re.fullmatch`**    | Find `Payment terms: net N days.` lines       | Exact full line, digits `[0-9]` only |
+| **Pure `decide()` function** | answered / insufficient / conflicting           | Easy to unit test                      |
 
 ### Layer 5 — Auth & Secrets
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **Random tokens + sha256** | Credential storage | Only the hash is in the DB |
+| Tech                                | Role                         | Notes                                         |
+| ----------------------------------- | ---------------------------- | --------------------------------------------- |
+| **Random tokens + sha256**    | Credential storage           | Only the hash is in the DB                    |
 | **`api_credentials` table** | token hash → company + role | 6 rows: feed, operations, finance per company |
-| **Host secret manager** | DB URLs and runtime secrets | Never in repo, README, logs, screenshots |
+| **Host secret manager**       | DB URLs and runtime secrets  | Never in repo, README, logs, screenshots      |
 
 ### Layer 6 — Infra & Deployment
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **Docker + Compose** | Container, local run | Multi-stage, non-root |
-| **Render / Fly.io** | Sandbox host | Any container host works |
-| **Neon pooled URL** | App runtime | PgBouncer, transaction mode |
-| **Neon direct URL** | Migrations only | DDL outside the pooler |
-| **Neon branches** | Migration rehearsal | Create → migrate → test → delete |
+| Tech                       | Role                 | Notes                               |
+| -------------------------- | -------------------- | ----------------------------------- |
+| **Docker + Compose** | Container, local run | Multi-stage, non-root               |
+| **Render / Fly.io**  | Sandbox host         | Any container host works            |
+| **Neon pooled URL**  | App runtime          | PgBouncer, transaction mode         |
+| **Neon direct URL**  | Migrations only      | DDL outside the pooler              |
+| **Neon branches**    | Migration rehearsal  | Create → migrate → test → delete |
 
 ### Layer 7 — Testing
 
-| Tech | Role | Notes |
-|------|------|-------|
-| **pytest** | Test runner | Real Postgres, no mocks |
-| **httpx / TestClient** | API-level tests | Alt: requests |
+| Tech                                       | Role             | Notes                     |
+| ------------------------------------------ | ---------------- | ------------------------- |
+| **pytest**                           | Test runner      | Real Postgres, no mocks   |
+| **httpx / TestClient**               | API-level tests  | Alt: requests             |
 | **`ThreadPoolExecutor` + barrier** | Concurrency test | Separate real connections |
 
 ---
@@ -331,17 +322,17 @@ WHERE documents.current_revision < EXCLUDED.current_revision;
 
 ### 6.2 Ingest results
 
-| Case | HTTP | `status` |
-|------|------|----------|
-| New highest revision (upsert or withdraw) | 200 | `applied` |
-| Older revision | 200 | `stale` |
-| Same `event_id`, same fields (any key order) | 200 | `retry` |
-| New `event_id`, same doc + revision + business fields | 200 | `duplicate_revision` |
-| Same `event_id`, changed fields | 409 | `conflict` |
-| Same doc + revision, different business fields | 409 | `conflict` |
-| Malformed body, unknown field, bad visibility, revision ≤ 0 | 422 | `invalid` |
-| Missing or bad token | 401 | — |
-| Reader token on `/events` | 403 | — |
+| Case                                                         | HTTP | `status`             |
+| ------------------------------------------------------------ | ---- | ---------------------- |
+| New highest revision (upsert or withdraw)                    | 200  | `applied`            |
+| Older revision                                               | 200  | `stale`              |
+| Same `event_id`, same fields (any key order)               | 200  | `retry`              |
+| New `event_id`, same doc + revision + business fields      | 200  | `duplicate_revision` |
+| Same `event_id`, changed fields                            | 409  | `conflict`           |
+| Same doc + revision, different business fields               | 409  | `conflict`           |
+| Malformed body, unknown field, bad visibility, revision ≤ 0 | 422  | `invalid`            |
+| Missing or bad token                                         | 401  | —                     |
+| Reader token on `/events`                                  | 403  | —                     |
 
 Withdraw rules: a withdraw with no earlier document still creates a `withdrawn` row (the marker). A later higher upsert replaces it.
 
@@ -379,6 +370,7 @@ def decide(rows):
 ```
 
 Fixed rules:
+
 - Question check: `question.strip().lower() == "what are the payment terms?"`, else `422`.
 - Valid term = exact full line, `N` ≥ 1 with no leading zeros, ASCII digits only.
 - Several valid lines in one excerpt all count. Disagreement gives `conflicting_evidence`.
@@ -392,6 +384,7 @@ Fixed rules:
 > ⚠️ **Deployment is NOT a final phase.** The skeleton goes live in Phase 1. Every phase adds to the live service.
 
 ### Phase 1 — Foundation & Deploy Skeleton (0:00–0:45)
+
 **Goal:** Repo, database, auth, live health check
 
 - [ ] Repo, pinned `requirements.txt`, `.gitignore`, `.env.example`
@@ -407,6 +400,7 @@ Fixed rules:
 ---
 
 ### Phase 2 — Ingest (0:45–1:45)
+
 **Goal:** `POST /events` is correct and atomic
 
 - [ ] `schemas.py` strict validation
@@ -419,6 +413,7 @@ Fixed rules:
 ---
 
 ### Phase 3 — Answers & Fixture Replay (1:45–2:30)
+
 **Goal:** `POST /answers` returns evidence or refuses
 
 - [ ] SQL query and `decide()`
@@ -431,6 +426,7 @@ Fixed rules:
 ---
 
 ### Phase 4 — Concurrency, Deploy & Docs (2:30–4:00)
+
 **Goal:** Prove the race guarantees, ship, document
 
 - [ ] Concurrency tests on real Postgres
@@ -445,26 +441,24 @@ Fixed rules:
 
 ## 8. Key Design Decisions
 
-| Decision | Choice | Why |
-|----------|--------|-----|
-| Answer approach | Deterministic SQL + exact line match | Fixed question, exact citation, no LLM needed |
-| Tables | 3 only: `api_credentials`, `events`, `documents` | Smallest design that still catches every case |
-| Concurrency | `pg_advisory_xact_lock` per company + document | Works even before the document row exists; pooler-safe |
-| Event dedupe | `ON CONFLICT DO NOTHING` on `(company, event_id)` | Safe even if two requests share an event ID |
-| Retry vs conflict | Compare stored columns | No hashes needed; fields are fixed |
-| Conflicting revisions | Look up `events` by `(company, document_id, revision)` | Remembers stale revisions without an extra table |
-| Current state | `documents` holds the latest only | No fallback to older revisions is possible |
-| Withdraw | `state = 'withdrawn'` row with its revision | Marker blocks delayed old events |
-| Tenant isolation | `company` from the token, first column of every key and query | Client cannot choose a company |
-| Visibility | Filtered inside SQL | Hidden rows never reach Python, responses or logs |
-| No-leak response | Same body for "no supplier" and "hidden only" | Existence of restricted data is not revealed |
-| Credentials | Random tokens, sha256 stored | Raw tokens never in DB, repo or logs |
-| Supplier match | `lower(btrim(...))` in SQL, on both sides | No extra normalized column to keep in sync |
-| Neon connections | App → pooled, migrations → direct | Pooler for short requests, direct for DDL |
-| Session state | None used | One transaction + transaction-scoped lock; prepared statements off |
-| Isolation level | Default READ COMMITTED | The lock already serializes one document |
-
-
+| Decision              | Choice                                                          | Why                                                                |
+| --------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Answer approach       | Deterministic SQL + exact line match                            | Fixed question, exact citation, no LLM needed                      |
+| Tables                | 3 only: `api_credentials`, `events`, `documents`          | Smallest design that still catches every case                      |
+| Concurrency           | `pg_advisory_xact_lock` per company + document                | Works even before the document row exists; pooler-safe             |
+| Event dedupe          | `ON CONFLICT DO NOTHING` on `(company, event_id)`           | Safe even if two requests share an event ID                        |
+| Retry vs conflict     | Compare stored columns                                          | No hashes needed; fields are fixed                                 |
+| Conflicting revisions | Look up `events` by `(company, document_id, revision)`      | Remembers stale revisions without an extra table                   |
+| Current state         | `documents` holds the latest only                             | No fallback to older revisions is possible                         |
+| Withdraw              | `state = 'withdrawn'` row with its revision                   | Marker blocks delayed old events                                   |
+| Tenant isolation      | `company` from the token, first column of every key and query | Client cannot choose a company                                     |
+| Visibility            | Filtered inside SQL                                             | Hidden rows never reach Python, responses or logs                  |
+| No-leak response      | Same body for "no supplier" and "hidden only"                   | Existence of restricted data is not revealed                       |
+| Credentials           | Random tokens, sha256 stored                                    | Raw tokens never in DB, repo or logs                               |
+| Supplier match        | `lower(btrim(...))` in SQL, on both sides                     | No extra normalized column to keep in sync                         |
+| Neon connections      | App → pooled, migrations → direct                             | Pooler for short requests, direct for DDL                          |
+| Session state         | None used                                                       | One transaction + transaction-scoped lock; prepared statements off |
+| Isolation level       | Default READ COMMITTED                                          | The lock already serializes one document                           |
 
 ## 9. Recommended Build Order
 
@@ -543,34 +537,34 @@ The links are logical, not foreign keys: `company` is the shared value.
 
 ### 11.1 Replay of `events.jsonl`
 
-| # | Feed | event_id | Doc | Rev | What happens | HTTP | `status` |
-|---|------|----------|-----|-----|--------------|------|----------|
-| 1 | alder | evt-001 | terms-01 | 1 | First event | 200 | `applied` |
-| 2 | birch | evt-001 | terms-01 | 1 | Same IDs, other company | 200 | `applied` |
-| 3 | alder | evt-002 | terms-01 | 3 | Finance-only, net 45 | 200 | `applied` |
-| 4 | alder | evt-003 | terms-01 | 2 | Arrives late | 200 | `stale` |
-| 5 | alder | evt-002 | terms-01 | 3 | Same event again | 200 | `retry` |
-| 6 | alder | evt-004 | terms-01 | 2 | New ID, same content as #4 | 200 | `duplicate_revision` |
-| 7 | alder | evt-005 | terms-02 | 1 | Second Kite document | 200 | `applied` |
-| 8 | alder | evt-006 | terms-03 | 4 | Withdraw, no earlier doc (marker) | 200 | `applied` |
-| 9 | alder | evt-007 | terms-03 | 3 | Upsert below the marker | 200 | `stale` |
-| 10 | alder | evt-008 | terms-04 | 1 | Cedar, no valid line | 200 | `applied` |
-| 11 | alder | evt-009 | terms-05 | 2 | Wren, finance-only | 200 | `applied` |
-| 12 | alder | evt-010 | terms-01 | 2 | Same revision, different content (net 61 vs net 60) | **409** | `conflict` |
+| #  | Feed  | event_id | Doc      | Rev | What happens                                        | HTTP          | `status`             |
+| -- | ----- | -------- | -------- | --- | --------------------------------------------------- | ------------- | ---------------------- |
+| 1  | alder | evt-001  | terms-01 | 1   | First event                                         | 200           | `applied`            |
+| 2  | birch | evt-001  | terms-01 | 1   | Same IDs, other company                             | 200           | `applied`            |
+| 3  | alder | evt-002  | terms-01 | 3   | Finance-only, net 45                                | 200           | `applied`            |
+| 4  | alder | evt-003  | terms-01 | 2   | Arrives late                                        | 200           | `stale`              |
+| 5  | alder | evt-002  | terms-01 | 3   | Same event again                                    | 200           | `retry`              |
+| 6  | alder | evt-004  | terms-01 | 2   | New ID, same content as #4                          | 200           | `duplicate_revision` |
+| 7  | alder | evt-005  | terms-02 | 1   | Second Kite document                                | 200           | `applied`            |
+| 8  | alder | evt-006  | terms-03 | 4   | Withdraw, no earlier doc (marker)                   | 200           | `applied`            |
+| 9  | alder | evt-007  | terms-03 | 3   | Upsert below the marker                             | 200           | `stale`              |
+| 10 | alder | evt-008  | terms-04 | 1   | Cedar, no valid line                                | 200           | `applied`            |
+| 11 | alder | evt-009  | terms-05 | 2   | Wren, finance-only                                  | 200           | `applied`            |
+| 12 | alder | evt-010  | terms-01 | 2   | Same revision, different content (net 61 vs net 60) | **409** | `conflict`           |
 
 ### 11.2 Expected answers after replay
 
-| Company | Reader | Supplier | Result | Why |
-|---------|--------|----------|--------|-----|
-| alder | operations | Kite Bearings | `answered`, 30, cites terms-02 r1 | terms-01 latest (r3) is finance-only, no fallback to r1 or r2 |
-| alder | finance | Kite Bearings | `conflicting_evidence`, cites terms-01 r3 (45) and terms-02 r1 (30) | Two documents disagree, no chosen value |
-| birch | operations or finance | Kite Bearings | `answered`, 90, cites terms-01 r1 | Birch data only |
-| alder | any | Finch Metals | `insufficient_evidence` | terms-03 withdrawn |
-| alder | any | Cedar Components | `insufficient_evidence` | "10 days" text is not a term line |
-| alder | operations | Wren Plastics | `insufficient_evidence` | Finance-only, same as unknown supplier |
-| alder | finance | Wren Plastics | `answered`, 75, cites terms-05 r2 | Finance can see it |
-| alder | any | unknown supplier | `insufficient_evidence` | Identical to the Wren operations case |
-| birch | any | Finch, Cedar, Wren | `insufficient_evidence` | Those documents belong to Alder |
+| Company | Reader                | Supplier           | Result                                                                | Why                                                           |
+| ------- | --------------------- | ------------------ | --------------------------------------------------------------------- | ------------------------------------------------------------- |
+| alder   | operations            | Kite Bearings      | `answered`, 30, cites terms-02 r1                                   | terms-01 latest (r3) is finance-only, no fallback to r1 or r2 |
+| alder   | finance               | Kite Bearings      | `conflicting_evidence`, cites terms-01 r3 (45) and terms-02 r1 (30) | Two documents disagree, no chosen value                       |
+| birch   | operations or finance | Kite Bearings      | `answered`, 90, cites terms-01 r1                                   | Birch data only                                               |
+| alder   | any                   | Finch Metals       | `insufficient_evidence`                                             | terms-03 withdrawn                                            |
+| alder   | any                   | Cedar Components   | `insufficient_evidence`                                             | "10 days" text is not a term line                             |
+| alder   | operations            | Wren Plastics      | `insufficient_evidence`                                             | Finance-only, same as unknown supplier                        |
+| alder   | finance               | Wren Plastics      | `answered`, 75, cites terms-05 r2                                   | Finance can see it                                            |
+| alder   | any                   | unknown supplier   | `insufficient_evidence`                                             | Identical to the Wren operations case                         |
+| birch   | any                   | Finch, Cedar, Wren | `insufficient_evidence`                                             | Those documents belong to Alder                               |
 
 For the first row, the test must check the **citations**, not only the number. A wrong fallback to terms-01 r1 would also say 30.
 
@@ -578,29 +572,29 @@ For the first row, the test must check the **citations**, not only the number. A
 
 ## 12. Bottleneck Checklist
 
-| # | Bottleneck | Where it shows up | Handled by |
-|---|------------|-------------------|------------|
-| 1 | Same `event_id` in two companies | Fixture #1 and #2 | Key `(company, event_id)` |
-| 2 | Same `document_id` in two companies | Fixture #1 and #2 | Key `(company, document_id)`, `WHERE company` in every query |
-| 3 | Events out of order | Fixture #3, #4 | Compare with `current_revision` |
-| 4 | Stale event with different content | Fixture #12 | Conflict check before stale check |
-| 5 | Duplicate revision under a new ID | Fixture #6 | Lookup in `events` by doc + revision |
-| 6 | Retry | Fixture #5 | `ON CONFLICT DO NOTHING` + field comparison |
-| 7 | Withdraw with no earlier document | Fixture #8 | Marker row with NULL fields |
-| 8 | Old upsert after a withdraw | Fixture #9 | Marker keeps its revision |
-| 9 | Text that looks like a term | Fixture #10 ("10 days") | Exact full-line match |
-| 10 | Newer finance-only revision hides older ops revision | terms-01 for operations | `documents` holds latest only, no fallback |
-| 11 | Two documents disagree | Alder finance, Kite | `conflicting_evidence`, no value |
-| 12 | Hidden evidence leaks through the response | Wren for operations | Same body as unknown supplier |
-| 13 | Two events for one document at the same time | Concurrency test | Advisory lock + guarded `UPDATE ... WHERE current_revision <` |
-| 14 | Same `event_id` sent twice at the same time | Concurrency test | Primary key + `ON CONFLICT` |
-| 15 | Database error in the middle | Any request | One transaction, rollback, safe retry |
-| 16 | Pooled Neon connection | Deploy | No session state, transaction-scoped lock, prepared statements off |
-| 17 | Neon idle suspend, slow first connection | First request after idle | Pool timeout, connection check on checkout, `smoke.py` retries |
-| 18 | Migrations through the pooler | Deploy | Migrations use the direct URL |
-| 19 | Secrets leak | Repo, logs, screenshots | Env vars only, hashed tokens, log rule |
-| 20 | Unicode digits or `\r\n` in excerpts | Line matching | `[0-9]`, `splitlines()`, `fullmatch` |
-| 21 | Case and whitespace in supplier or question | `/answers` | `lower(btrim())` in SQL, `strip().lower()` for the question |
+| #  | Bottleneck                                           | Where it shows up        | Handled by                                                         |
+| -- | ---------------------------------------------------- | ------------------------ | ------------------------------------------------------------------ |
+| 1  | Same `event_id` in two companies                   | Fixture #1 and #2        | Key `(company, event_id)`                                        |
+| 2  | Same `document_id` in two companies                | Fixture #1 and #2        | Key `(company, document_id)`, `WHERE company` in every query   |
+| 3  | Events out of order                                  | Fixture #3, #4           | Compare with `current_revision`                                  |
+| 4  | Stale event with different content                   | Fixture #12              | Conflict check before stale check                                  |
+| 5  | Duplicate revision under a new ID                    | Fixture #6               | Lookup in `events` by doc + revision                             |
+| 6  | Retry                                                | Fixture #5               | `ON CONFLICT DO NOTHING` + field comparison                      |
+| 7  | Withdraw with no earlier document                    | Fixture #8               | Marker row with NULL fields                                        |
+| 8  | Old upsert after a withdraw                          | Fixture #9               | Marker keeps its revision                                          |
+| 9  | Text that looks like a term                          | Fixture #10 ("10 days")  | Exact full-line match                                              |
+| 10 | Newer finance-only revision hides older ops revision | terms-01 for operations  | `documents` holds latest only, no fallback                       |
+| 11 | Two documents disagree                               | Alder finance, Kite      | `conflicting_evidence`, no value                                 |
+| 12 | Hidden evidence leaks through the response           | Wren for operations      | Same body as unknown supplier                                      |
+| 13 | Two events for one document at the same time         | Concurrency test         | Advisory lock + guarded `UPDATE ... WHERE current_revision <`    |
+| 14 | Same `event_id` sent twice at the same time        | Concurrency test         | Primary key + `ON CONFLICT`                                      |
+| 15 | Database error in the middle                         | Any request              | One transaction, rollback, safe retry                              |
+| 16 | Pooled Neon connection                               | Deploy                   | No session state, transaction-scoped lock, prepared statements off |
+| 17 | Neon idle suspend, slow first connection             | First request after idle | Pool timeout, connection check on checkout, `smoke.py` retries   |
+| 18 | Migrations through the pooler                        | Deploy                   | Migrations use the direct URL                                      |
+| 19 | Secrets leak                                         | Repo, logs, screenshots  | Env vars only, hashed tokens, log rule                             |
+| 20 | Unicode digits or `\r\n` in excerpts               | Line matching            | `[0-9]`, `splitlines()`, `fullmatch`                         |
+| 21 | Case and whitespace in supplier or question          | `/answers`             | `lower(btrim())` in SQL, `strip().lower()` for the question    |
 
 ---
 
@@ -608,23 +602,23 @@ For the first row, the test must check the **citations**, not only the number. A
 
 All tests run on real Postgres (docker-compose or a Neon branch). No in-memory mocks.
 
-| Test | What it proves |
-|------|----------------|
-| Full fixture replay | Table 11.1 statuses match, #12 is `409` |
-| Expected answers after replay | Table 11.2 matches, including citations |
-| Withdraw r5, then stale upsert r4 | Stays withdrawn, `stale` |
-| Withdraw r5, then upsert r6 | Document restored |
-| Same `event_id` + same fields, different key order | `retry`, state unchanged |
-| Same `event_id` + changed fields | `409` |
-| Same doc + revision, different content, revision already stale | `409` (not `stale`) |
-| Malformed body, unknown field, bad visibility, revision 0, supplier on withdraw | `4xx`, no rows changed |
-| Reader token on `/events`, feed token on `/answers` | `403` |
-| Alder and Birch with same IDs | Answers never mix |
-| Supplier with different case and spaces, question with different case | Still matches |
-| Lines like `net 0 days`, `net 30 days` (no period), `payment terms:` in lower case | Not accepted as terms |
-| **Concurrency:** 20 threads, one document, revisions 1..20 shuffled | Final `current_revision = 20`, every event recorded once |
-| **Concurrency:** 10 threads, same `event_id` + fields | One `applied`, rest `retry` |
-| **Concurrency:** 2 threads, same doc + revision, different content | One wins, one `409` |
+| Test                                                                                     | What it proves                                             |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Full fixture replay                                                                      | Table 11.1 statuses match, #12 is `409`                  |
+| Expected answers after replay                                                            | Table 11.2 matches, including citations                    |
+| Withdraw r5, then stale upsert r4                                                        | Stays withdrawn, `stale`                                 |
+| Withdraw r5, then upsert r6                                                              | Document restored                                          |
+| Same `event_id` + same fields, different key order                                     | `retry`, state unchanged                                 |
+| Same `event_id` + changed fields                                                       | `409`                                                    |
+| Same doc + revision, different content, revision already stale                           | `409` (not `stale`)                                    |
+| Malformed body, unknown field, bad visibility, revision 0, supplier on withdraw          | `4xx`, no rows changed                                   |
+| Reader token on `/events`, feed token on `/answers`                                  | `403`                                                    |
+| Alder and Birch with same IDs                                                            | Answers never mix                                          |
+| Supplier with different case and spaces, question with different case                    | Still matches                                              |
+| Lines like `net 0 days`, `net 30 days` (no period), `payment terms:` in lower case | Not accepted as terms                                      |
+| **Concurrency:** 20 threads, one document, revisions 1..20 shuffled                | Final `current_revision = 20`, every event recorded once |
+| **Concurrency:** 10 threads, same `event_id` + fields                            | One `applied`, rest `retry`                            |
+| **Concurrency:** 2 threads, same doc + revision, different content                 | One wins, one `409`                                      |
 
 Concurrency tests use a barrier so all threads start together, each with its own real connection. The test prints the status list and the final `documents` row.
 
@@ -634,20 +628,22 @@ Concurrency tests use a barrier so all threads start together, each with its own
 
 ## 14. Secrets, Connections & Release Safety
 
-| Item | Where it lives |
-|------|----------------|
-| `DATABASE_URL_POOLED` | Host secret manager (app runtime) |
-| `DATABASE_URL_DIRECT` | Host secret manager or CI (migrations only) |
-| Demo tokens | Printed once by `seed.py`, saved to a gitignored file, DB keeps only hashes |
-| `.env.example` | Variable names only |
+| Item                    | Where it lives                                                                |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| `DATABASE_URL_POOLED` | Host secret manager (app runtime)                                             |
+| `DATABASE_URL_DIRECT` | Host secret manager or CI (migrations only)                                   |
+| Demo tokens             | Printed once by `seed.py`, saved to a gitignored file, DB keeps only hashes |
+| `.env.example`        | Variable names only                                                           |
 
 **Logging rule:** log request ID, company, role, route, status code, latency. Never log tokens, excerpts, supplier names or request bodies.
 
 **Pooled vs direct (Neon):**
+
 - App uses **pooled**. The ingest design is one transaction with a transaction-scoped lock, so it does **not** depend on session state. No `SET`, no session locks, no temp tables, prepared statements off.
 - Migrations use **direct**, since DDL is safer outside the pooler.
 
 **Stopping a bad release without losing data:**
+
 - Migrations are additive (add, never drop), so old and new code both work.
 - Roll back by redeploying the previous image. No down-migration, so ingested events stay.
 - If data is damaged, restore from a Neon branch or point-in-time restore.
@@ -663,6 +659,7 @@ Concurrency tests use a barrier so all threads start together, each with its own
 - **Helping the customer verify an answer:** give the citation (document ID, revision, line) and ask them to open that document at that revision. For `insufficient_evidence`, say in plain words that no visible document has a valid payment-terms line. Never say whether hidden documents exist.
 
 **Known gaps**
+
 - Only one question supported.
 - No token rotation endpoint, only revoke in the DB.
 - No pagination or rate limiting.
