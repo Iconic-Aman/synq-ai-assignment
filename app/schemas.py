@@ -27,3 +27,30 @@ class EventRequest(BaseModel):
 
 class EventResponse(BaseModel):
     status: Literal["applied", "stale", "retry", "duplicate_revision"]
+
+
+class AnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    supplier: str = Field(min_length=1)
+    question: str
+
+    @model_validator(mode="after")
+    def validate_fields(self) -> "AnswerRequest":
+        if not self.supplier.strip():
+            raise ValueError("supplier must be non-blank")
+        if self.question.strip().lower() != "what are the payment terms?":
+            raise ValueError("unsupported question")
+        return self
+
+
+class Citation(BaseModel):
+    document_id: str
+    revision: int
+    line: str
+
+
+class AnswerResponse(BaseModel):
+    status: Literal["answered", "insufficient_evidence", "conflicting_evidence"]
+    net_days: int | None = None
+    citations: list[Citation]

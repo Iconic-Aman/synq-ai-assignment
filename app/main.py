@@ -1,9 +1,10 @@
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
+from app.answers import answer_question
 from app.auth import Identity, require_roles
 from app.db import close_pool, get_conn
 from app.ingest import ConflictError, ingest_event
-from app.schemas import EventRequest, EventResponse
+from app.schemas import AnswerRequest, AnswerResponse, EventRequest, EventResponse
 
 
 @asynccontextmanager
@@ -54,3 +55,12 @@ def post_events(
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail="conflict") from exc
     return EventResponse(status=status)
+
+
+@app.post("/answers", response_model=AnswerResponse, response_model_exclude_none=True)
+def post_answers(
+    req: AnswerRequest,
+    identity: Identity = Depends(require_roles("operations", "finance")),
+) -> dict:
+    with get_conn() as conn:
+        return answer_question(conn, identity.company, identity.role, req.supplier)
